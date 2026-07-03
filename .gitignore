@@ -1,6 +1,7 @@
 ﻿# Ignore data directories and files
 Data/
 Rp3/data/
+Rp3/.git_backup/
 *.csv
 *.rar
 *.zip
