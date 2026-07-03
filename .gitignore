@@ -1,0 +1,7 @@
+﻿# Ignore data directories and files
+Data/
+*.csv
+*.rar
+*.zip
+__pycache__/
+.ipynb_checkpoints/
