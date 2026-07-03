@@ -1,7 +1,14 @@
 ﻿# Ignore data directories and files
 Data/
+Rp3/data/
 *.csv
 *.rar
 *.zip
+*.nb.html
+*.html
 __pycache__/
 .ipynb_checkpoints/
+*.RData
+*.RDataTmp
+*.Rhistory
+Rp3/renv/library/
