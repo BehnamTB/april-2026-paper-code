@@ -13,3 +13,4 @@ __pycache__/
 *.RDataTmp
 *.Rhistory
 Rp3/renv/library/
+Rp3/.Rproj.user/

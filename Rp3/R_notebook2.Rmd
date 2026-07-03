@@ -1,0 +1,1133 @@
+---
+title: "Camp Fire Evacuation Timing: Multilevel Discrete-Time Hazard Model"
+author: "OpenAI"
+date: "`r Sys.Date()`"
+output:
+  html_notebook:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6,
+  dpi = 150
+)
+```
+
+# Study framing
+
+This notebook estimates a **multilevel discrete-time event-history model** for wildfire evacuation timing among the subset of residents whose evacuation onset could be inferred.
+
+## Core design
+
+- **Outcome sample (egos):** 672 individuals with inferred evacuation time
+- **Alter universe:** all nodes in the home-location file
+- **Dynamic threat:** active fire threat using `Obs_Window__min_`
+- **Dynamic social context:** peers split into **within-home-BG** and **outside-home-BG** groups
+- **Static social context:** interpretable ego-network measures and selected global centrality measures
+- **Dependence structure:** repeated person-period observations plus shared block-group context
+
+## Main interpretation
+
+This is a model of **earlier vs. later evacuation onset among observed evacuees**, not a full population-wide model of whether someone evacuated.
+
+# Workflow diagram
+
+```{r workflow-diagram, results='asis'}
+if (requireNamespace("DiagrammeR", quietly = TRUE)) {
+  DiagrammeR::mermaid(
+"
+graph TD
+  A[672 timed evacuees] --> B[Build person-period table]
+  C[All nodes file] --> D[Merge BG orders/warnings]
+  D --> E[Alter time-varying exposure table]
+  F[Fire spots + Obs_Window__min_] --> G[Active fire windows]
+  G --> B
+  G --> E
+  H[Final combined network] --> I[Static ego-network measures]
+  H --> J[Ego-to-alter peer linkage]
+  J --> E
+  B --> K[Merge dynamic own threat/info]
+  E --> L[Aggregate peer variables: within-BG vs outside-BG]
+  I --> M[Merge static network variables]
+  K --> N[Final long-format model table]
+  L --> N
+  M --> N
+  N --> O[Multilevel cloglog model]
+  N --> P[Robustness models]
+")
+}
+```
+
+# Packages
+
+```{r packages}
+# install.packages("future")
+# renv::init()
+```
+
+
+```{r packages}
+required_pkgs <- c(
+  "data.table", "dplyr", "tidyr", "stringr", "purrr", "lubridate",
+  "sf", "igraph", "RANN", "ggplot2", "scales", "forcats",
+  "glmmTMB", "broom.mixed", "patchwork"
+)
+
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  message("Install missing packages before knitting: ", paste(missing_pkgs, collapse = ", "))
+}
+
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(lubridate)
+library(sf)
+library(igraph)
+library(RANN)
+library(ggplot2)
+library(scales)
+library(forcats)
+library(glmmTMB)
+library(broom.mixed)
+library(patchwork)
+```
+
+# User settings and file paths
+
+Edit these paths to match your local machine. The notebook assumes the final combined network and all-nodes file are available.
+
+```{r config}
+# Core files
+PERSON_PATH     <- "data/df_forR_Jan2026_6.csv"       # 672 timed evacuees
+FIRE_PATH       <- "data/firespots_nov8_1.csv"
+BG_ORDERS_SHP   <- "data/shapefiles/bg_orders1.shp"              # complete shapefile set preferred
+NETWORK_PATH    <- "data/dfa1.csv"  # <-- update this
+ALL_USERS_PATH  <- "data/final_df_home0_sovi_Jan26.csv"     # <-- update this
+
+# Time design
+START_HOUR   <- 7.0
+INTERVAL_MIN <- 15
+STEP_HR      <- INTERVAL_MIN / 60
+
+# Modeling options
+USE_WEIGHTED_PEERS        <- FALSE
+WEIGHT_COL                <- "overlap_time"   # alternative: overlap_count
+COMPUTE_BETWEENNESS       <- TRUE
+BETWEENNESS_CUTOFF        <- 6                 # finite cutoff for approximate betweenness in large graph
+INCLUDE_PEER_EVACUATION   <- TRUE              # use only as secondary / robustness evidence
+STRONG_TIE_QUANTILE       <- 0.75              # for strong-tie share
+
+# Candidate BG variables (start broad; select later)
+BG_CANDIDATES <- c(
+  "Median_Household_Income", "Perc_PublicAssist_Among_AllHH", "Perc_Unemployed",
+  "Perc_65plus", "Perc_Under5", "Perc_Hispanic", "Perc_LimitedEnglish_HH", "Perc_FemaleHeaded_HH",
+  "Perc_RenterOccupied_Among_Occupied", "Perc_MobileHomes", "Perc_UnoccupiedUnits", "Perc_HH_SocialSecurity",
+  "Perc_Renter_CostBurden_30plus", "home_work_dist_km"
+)
+
+
+```
+
+# Helper functions
+
+```{r helpers}
+read_table <- function(path) {
+  ext <- tools::file_ext(path)
+  if (tolower(ext) == "csv") return(fread(path))
+  if (tolower(ext) %in% c("parquet", "pq")) {
+    if (!requireNamespace("arrow", quietly = TRUE)) stop("arrow package is required for parquet files")
+    return(as.data.table(arrow::read_parquet(path)))
+  }
+  stop("Unsupported file type: ", ext)
+}
+
+zscore <- function(x) {
+  x <- as.numeric(x)
+  s <- sd(x, na.rm = TRUE)
+  m <- mean(x, na.rm = TRUE)
+  if (is.na(s) || s == 0) return(x - m)
+  (x - m) / s
+}
+
+to_hour_decimal <- function(x) as.numeric(x)
+
+to_geoid12 <- function(x) {
+  x <- as.character(x)
+  x[x %in% c("", "NA", "NaN", "nan")] <- NA_character_
+  out <- vapply(x, function(val) {
+    if (is.na(val)) return(NA_character_)
+    digits <- gsub("[^0-9]", "", val)
+    if (digits == "") return(NA_character_)
+    sprintf("%012s", digits)
+  }, character(1))
+  out <- gsub(" ", "0", out, fixed = TRUE)
+  out
+}
+
+build_person_period <- function(df_person, start_hour = 7, step_hr = 0.25) {
+  dt <- as.data.table(df_person)
+  dt <- dt[!is.na(evtime) & evtime >= start_hour]
+
+  out <- dt[, {
+    event_idx <- floor((evtime - start_hour) / step_hr)
+    t_idx <- 0:event_idx
+    t_start <- start_hour + t_idx * step_hr
+    t_end <- t_start + step_hr
+    .(t_idx = t_idx,
+      t_start = t_start,
+      t_end = t_end,
+      time_since_start_hr = t_start - start_hour,
+      event = as.integer(t_idx == event_idx))
+  }, by = maid]
+
+  out[]
+}
+
+# Active fire window logic:
+# a fire spot is active at time t if TimeH <= t < TimeH + Obs_Window__min_ / 60
+compute_fire_distance_tables <- function(homes_dt, fire_dt, interval_starts) {
+  homes <- unique(as.data.table(homes_dt)[, .(maid, x_f, y_f)])
+  fire  <- as.data.table(fire_dt)[!is.na(TimeH) & !is.na(X) & !is.na(Y)]
+  fire[, active_end_hr := TimeH + (Obs_Window__min_ / 60)]
+
+  out_list <- lapply(interval_starts, function(tt) {
+    cumulative <- fire[TimeH <= tt, .(X, Y)]
+    active     <- fire[TimeH <= tt & active_end_hr > tt, .(X, Y)]
+
+    home_xy <- as.matrix(homes[, .(x_f, y_f)])
+
+    if (nrow(cumulative) > 0) {
+      nn_cum <- RANN::nn2(data = as.matrix(cumulative), query = home_xy, k = 1)
+      cum_dist <- nn_cum$nn.dists[, 1]
+    } else {
+      cum_dist <- rep(NA_real_, nrow(homes))
+    }
+
+    if (nrow(active) > 0) {
+      nn_act <- RANN::nn2(data = as.matrix(active), query = home_xy, k = 1)
+      act_dist <- nn_act$nn.dists[, 1]
+    } else {
+      act_dist <- rep(NA_real_, nrow(homes))
+    }
+
+    data.table(
+      maid = homes$maid,
+      t_start = tt,
+      cumulative_fire_dist_it = cum_dist,
+      active_fire_dist_it = act_dist
+    )
+  })
+
+  rbindlist(out_list)
+}
+
+add_warning_order_vars <- function(long_dt, base_dt) {
+  order_cols <- c("order_1", "order_2", "order_3", "order_4")
+  need_cols  <- c("maid", "warning", order_cols)
+
+  missing_cols <- setdiff(need_cols, names(base_dt))
+  if (length(missing_cols) > 0) {
+    stop("base_dt is missing required columns: ", paste(missing_cols, collapse = ", "))
+  }
+
+  merged <- copy(long_dt)
+
+  # Remove existing timing columns before merging to avoid .x/.y suffixes
+  existing_timing_cols <- intersect(names(merged), need_cols[-1])
+  if (length(existing_timing_cols) > 0) {
+    merged[, (existing_timing_cols) := NULL]
+  }
+
+  merged <- merge(
+    merged,
+    unique(base_dt[, ..need_cols]),
+    by = "maid",
+    all.x = TRUE
+  )
+
+  merged[, warning_received_it := fifelse(!is.na(warning) & warning <= t_start, 1L, 0L)]
+
+  merged[, order_stage_it := 0L]
+  for (cc in order_cols) {
+    merged[, order_stage_it := order_stage_it + fifelse(!is.na(get(cc)) & get(cc) <= t_start, 1L, 0L)]
+  }
+  merged[, any_order_it := as.integer(order_stage_it >= 1L)]
+
+  merged[]
+}
+```
+
+# Load core data
+
+
+```{r}
+file.exists(PERSON_PATH)
+file.exists(FIRE_PATH)
+file.exists(BG_ORDERS_SHP)
+file.exists(ALL_USERS_PATH)
+file.exists(NETWORK_PATH)
+```
+
+
+```{r load-data}
+person <- read_table(PERSON_PATH)
+fire   <- read_table(FIRE_PATH)
+
+# Fire time columns
+fire[, TimeH := to_hour_decimal(TimeH)]
+fire[, Obs_Window__min_ := as.numeric(Obs_Window__min_)]
+
+cat("person rows:", nrow(person), "\n")
+cat("fire rows:", nrow(fire), "\n")
+```
+
+# Read BG orders from shapefile and keep the attribute table
+
+We read the shapefile through `sf`, then use only the attributes needed for modeling. This assumes the shapefile components are complete.
+
+```{r load-bg-orders}
+bg_orders_sf <- st_read(BG_ORDERS_SHP, quiet = TRUE)
+
+bg_orders <- bg_orders_sf |>
+  st_drop_geometry() |>
+  as.data.table() |>
+  rename(
+    order_1 = order_1_Fi,
+    order_2 = order_2_Fi,
+    order_3 = order_3_Fi,
+    order_4 = order_4_Fi,
+    warning = warning_Fi
+  ) |>
+  mutate(GEOID_12 = to_geoid12(GEOID)) |>
+  as.data.table()
+
+bg_orders <- unique(bg_orders[, .(GEOID_12, order_1, order_2, order_3, order_4, warning, zone_First)])
+head(bg_orders)
+```
+
+# Prepare the ego sample (672 timed evacuees)
+
+```{r prep-ego-sample}
+# Harmonize the 672-person file to use a stable GEOID field
+if ("GEOID" %in% names(person)) {
+  person[, GEOID_12 := to_geoid12(GEOID)]
+} else if ("GEOID_left" %in% names(person)) {
+  person[, GEOID_12 := to_geoid12(GEOID_left)]
+} else if ("GEOID_right" %in% names(person)) {
+  person[, GEOID_12 := to_geoid12(GEOID_right)]
+} else {
+  stop("No usable GEOID field found in the 672-person file.")
+}
+
+# Standardize key column names if needed
+if ("x_f" %in% names(person) == FALSE && "x_f" %in% names(person) == FALSE && "x_f" %in% names(person) == FALSE) {
+  stop("The ego file must contain x_f and y_f.")
+}
+
+# Keep a broad candidate bank for now
+keep_person_cols <- unique(c(
+  "maid", "evtime", "x_f", "y_f", "GEOID_12",
+  "warning", "order_1", "order_2", "order_3", "order_4",
+  BG_CANDIDATES
+))
+keep_person_cols <- keep_person_cols[keep_person_cols %in% names(person)]
+
+person_model <- copy(person)[, ..keep_person_cols]
+for (cc in setdiff(names(person_model), c("maid", "GEOID_12"))) {
+  suppressWarnings(person_model[, (cc) := as.numeric(get(cc))])
+}
+person_model <- person_model[!is.na(maid) & !is.na(evtime) & !is.na(x_f) & !is.na(y_f) & evtime >= START_HOUR]
+
+cat("Ego sample after cleaning:", nrow(person_model), "rows\n")
+summary(person_model$evtime)
+```
+
+# Prepare the all-nodes alter universe
+
+The all-nodes file is not used as the outcome sample. It is used as the **alter universe** for peer exposure and network context.
+
+```{r prep-alter-universe}
+all_users <- read_table(ALL_USERS_PATH)
+
+if (!("maid" %in% names(all_users))) stop("ALL_USERS_PATH must contain maid")
+if (!("x_f" %in% names(all_users) && "y_f" %in% names(all_users))) stop("ALL_USERS_PATH must contain x_f and y_f")
+
+if ("GEOID" %in% names(all_users)) {
+  all_users[, GEOID_12 := to_geoid12(GEOID)]
+} else if ("Gid" %in% names(all_users)) {
+  all_users[, GEOID_12 := to_geoid12(Gid)]
+} else if ("gid" %in% names(all_users)) {
+  all_users[, GEOID_12 := to_geoid12(gid)]
+} else {
+  stop("All-users file must contain GEOID, Gid, or gid")
+}
+
+all_users[, x_f := as.numeric(x_f)]
+all_users[, y_f := as.numeric(y_f)]
+
+# Merge BG order/warning timing onto all nodes
+all_alters <- merge(all_users, bg_orders, by = "GEOID_12", all.x = TRUE)
+
+# Add evtime for observed timed egos when available, so peer evacuation share can use known alters
+all_alters <- merge(
+  all_alters,
+  unique(person_model[, .(maid, evtime)]),
+  by = "maid",
+  all.x = TRUE,
+  suffixes = c("", "_ego")
+)
+
+cat("Alter universe rows:", nrow(all_alters), "\n")
+head(all_alters)
+```
+
+# Load and normalize the final combined network
+
+The network should already be your final cleaned combined graph.
+
+```{r load-network}
+net_raw <- read_table(NETWORK_PATH)
+
+if ("From" %in% names(net_raw)) setnames(net_raw, "From", "source")
+if ("To" %in% names(net_raw))   setnames(net_raw, "To",   "target")
+if (!("source" %in% names(net_raw) && "target" %in% names(net_raw))) {
+  stop("Network file must contain From/To or source/target columns")
+}
+if (!("overlap_time" %in% names(net_raw)))  net_raw[, overlap_time := 1]
+if (!("overlap_count" %in% names(net_raw))) net_raw[, overlap_count := 1]
+
+network_dt <- unique(net_raw[, .(source, target, overlap_time, overlap_count)])
+cat("Network rows:", nrow(network_dt), "\n")
+head(network_dt)
+```
+
+# Compute static ego-network measures
+
+These are computed on the **full final network**, but we keep only the values for the 672 egos.
+
+We include interpretable measures first, and then closeness/betweenness as additional structural measures.
+
+```{r static-network-measures}
+# Build graph
+all_nodes_vec <- unique(c(network_dt$source, network_dt$target))
+g <- graph_from_data_frame(network_dt, directed = FALSE, vertices = data.frame(name = all_nodes_vec))
+E(g)$overlap_time  <- network_dt$overlap_time
+E(g)$overlap_count <- network_dt$overlap_count
+
+ego_ids <- unique(person_model$maid)
+
+# Basic measures
+node_degree        <- degree(g, mode = "all")
+node_strength_time <- strength(g, vids = V(g), weights = E(g)$overlap_time)
+node_strength_cnt  <- strength(g, vids = V(g), weights = E(g)$overlap_count)
+node_closeness     <- suppressWarnings(closeness(g, vids = V(g), normalized = TRUE))
+
+# Approximate betweenness for scalability
+if (COMPUTE_BETWEENNESS) {
+  node_betweenness <- estimate_betweenness(g, vids = V(g), cutoff = BETWEENNESS_CUTOFF, directed = FALSE)
+} else {
+  node_betweenness <- setNames(rep(NA_real_, gorder(g)), V(g)$name)
+}
+
+# Weighted local clustering can be expensive; use unweighted transitivity for interpretability
+node_clustering <- transitivity(g, type = "localundirected", isolates = "zero")
+
+# Average tie strength and strong-tie share
+edge_dt <- as.data.table(as_data_frame(g, what = "edges"))
+strong_cut <- quantile(edge_dt$overlap_time, probs = STRONG_TIE_QUANTILE, na.rm = TRUE)
+
+neighbor_strength_dt <- rbindlist(list(
+  edge_dt[, .(maid = from, overlap_time)],
+  edge_dt[, .(maid = to,   overlap_time)]
+))
+
+ego_strength_tbl <- neighbor_strength_dt[, .(
+  ego_avg_tie_time = mean(overlap_time, na.rm = TRUE),
+  ego_strong_tie_share = mean(overlap_time >= strong_cut, na.rm = TRUE)
+), by = maid]
+
+# Ego density: density among alters for each ego
+calc_ego_density <- function(graph, ego_name) {
+  if (!(ego_name %in% V(graph)$name)) return(NA_real_)
+  ngh <- neighbors(graph, ego_name)
+  k <- length(ngh)
+  if (k < 2) return(0)
+  subg <- induced_subgraph(graph, vids = ngh)
+  ecount(subg) / choose(k, 2)
+}
+
+# Optional day/night tie composition if your network includes a type column.
+# If not available, this section will be skipped.
+if ("network_type" %in% names(net_raw)) {
+  net_tmp <- copy(net_raw)
+  if ("From" %in% names(net_tmp)) setnames(net_tmp, "From", "source")
+  if ("To" %in% names(net_tmp)) setnames(net_tmp, "To", "target")
+  day_night_dt <- rbindlist(list(
+    net_tmp[, .(maid = source, network_type)],
+    net_tmp[, .(maid = target, network_type)]
+  ))[, .(
+    ego_night_share = mean(network_type == "night", na.rm = TRUE),
+    ego_day_share   = mean(network_type == "day",   na.rm = TRUE)
+  ), by = maid]
+} else {
+  day_night_dt <- data.table(maid = character(), ego_night_share = numeric(), ego_day_share = numeric())
+}
+
+ego_static <- data.table(
+  maid = V(g)$name,
+  ego_degree = as.numeric(node_degree),
+  ego_strength_time = as.numeric(node_strength_time),
+  ego_strength_count = as.numeric(node_strength_cnt),
+  ego_closeness = as.numeric(node_closeness),
+  ego_betweenness = as.numeric(node_betweenness),
+  ego_clustering = as.numeric(node_clustering)
+)
+
+ego_static <- merge(ego_static, ego_strength_tbl, by = "maid", all.x = TRUE)
+if (nrow(day_night_dt) > 0) {
+  ego_static <- merge(ego_static, day_night_dt, by = "maid", all.x = TRUE)
+}
+
+ego_static[, ego_density := vapply(maid, function(x) calc_ego_density(g, x), numeric(1))]
+
+ego_static <- ego_static[maid %in% ego_ids]
+
+person_model <- merge(person_model, ego_static, by = "maid", all.x = TRUE)
+# Keep all egos, including isolates / those absent from the network graph
+ego_fill_zero <- intersect(c(
+  "ego_degree", "ego_strength_time", "ego_strength_count", "ego_avg_tie_time",
+  "ego_density", "ego_clustering", "ego_betweenness", "ego_closeness",
+  "ego_night_share", "ego_day_share", "ego_strong_tie_share"
+), names(person_model))
+
+for (cc in ego_fill_zero) {
+  person_model[is.na(get(cc)), (cc) := 0]
+}
+
+# Indicator for whether the ego has any tie at all
+if ("ego_degree" %in% names(person_model)) {
+  person_model[, has_any_tie := as.integer(ego_degree > 0)]
+} else {
+  person_model[, has_any_tie := 0L]
+}
+
+# Standardize candidate static vars
+scale_static <- intersect(c(BG_CANDIDATES,
+                            "ego_degree", "ego_strength_time", "ego_strength_count",
+                            "ego_avg_tie_time", "ego_strong_tie_share", "ego_density",
+                            "ego_clustering", "ego_closeness", "ego_betweenness",
+                            "ego_night_share", "ego_day_share"), names(person_model))
+for (cc in scale_static) {
+  person_model[, paste0(cc, "_z") := zscore(get(cc))]
+}
+
+head(person_model)
+```
+
+# Plot: distributions of key ego-network measures
+
+```{r ego-distributions, fig.height=8}
+p1 <- ggplot(person_model, aes(x = ego_degree)) +
+  geom_histogram(bins = 30, fill = "#2E86AB", color = "white") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Degree distribution", x = "Degree", y = "Count")
+
+p2 <- ggplot(person_model, aes(x = ego_strength_time)) +
+  geom_histogram(bins = 30, fill = "#F18F01", color = "white") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Strength (overlap time)", x = "Strength", y = "Count")
+
+p3 <- ggplot(person_model, aes(x = ego_density)) +
+  geom_histogram(bins = 30, fill = "#7B2CBF", color = "white") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Ego density", x = "Density", y = "Count")
+
+p4 <- ggplot(person_model, aes(x = ego_clustering)) +
+  geom_histogram(bins = 30, fill = "#198754", color = "white") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Local clustering", x = "Clustering", y = "Count")
+
+(p1 + p2) / (p3 + p4)
+```
+
+# Build the person-period table for egos
+
+```{r build-long}
+long_dt <- build_person_period(person_model, start_hour = START_HOUR, step_hr = STEP_HR)
+person_unique <- unique(as.data.table(person_model))
+
+# Keep warning/order timing out of this merge; they are added dynamically later
+timing_cols <- c("warning", "order_1", "order_2", "order_3", "order_4")
+static_cols <- setdiff(names(person_unique), timing_cols)
+
+long_dt <- merge(
+  long_dt,
+  person_unique[, ..static_cols],
+  by = "maid",
+  all.x = TRUE
+)
+
+within_peer_vars <- grep("^peer_.*_within_bg$", names(long_dt), value = TRUE)
+outside_peer_vars <- grep("^peer_.*_outside_bg$", names(long_dt), value = TRUE)
+
+# Indicators: did this ego have any usable peers in that scope at that interval?
+if (length(within_peer_vars) > 0) {
+  long_dt[, has_within_bg_peer := as.integer(rowSums(!is.na(.SD)) > 0), .SDcols = within_peer_vars]
+} else {
+  long_dt[, has_within_bg_peer := 0L]
+}
+
+if (length(outside_peer_vars) > 0) {
+  long_dt[, has_outside_bg_peer := as.integer(rowSums(!is.na(.SD)) > 0), .SDcols = outside_peer_vars]
+} else {
+  long_dt[, has_outside_bg_peer := 0L]
+}
+
+# Structural absence -> fill with 0 so egos are not dropped
+for (cc in c(within_peer_vars, outside_peer_vars)) {
+  long_dt[is.na(get(cc)), (cc) := 0]
+}
+
+
+long_dt[, time_since_start_hr_sq := time_since_start_hr^2]
+
+cat("Long rows:", nrow(long_dt), "\n")
+cat("Events:", sum(long_dt$event), "\n")
+```
+
+# Add dynamic ego threat and official information
+
+```{r ego-dynamic}
+interval_starts <- sort(unique(long_dt$t_start))
+
+fire_long_ego <- compute_fire_distance_tables(
+  homes_dt = person_unique[, .(maid, x_f, y_f)],
+  fire_dt = fire,
+  interval_starts = interval_starts
+)
+
+long_dt <- merge(long_dt, fire_long_ego, by = c("maid", "t_start"), all.x = TRUE)
+long_dt <- add_warning_order_vars(long_dt, person_unique)
+
+# Standardize dynamic threat vars
+long_dt[, active_fire_dist_it_z := zscore(active_fire_dist_it)]
+long_dt[, cumulative_fire_dist_it_z := zscore(cumulative_fire_dist_it)]
+
+head(long_dt[, .(maid, t_start, active_fire_dist_it, cumulative_fire_dist_it, warning_received_it, order_stage_it)])
+```
+
+# Build alter time-varying exposure table
+
+This step creates time-varying fire exposure, warning exposure, and order stage for **all alters**.
+
+```{r alter-time-table}
+# Keep only columns needed for dynamic peer variables
+alter_base <- unique(as.data.table(all_alters)[, .(
+  maid, GEOID_12, x_f, y_f, warning, order_1, order_2, order_3, order_4, evtime
+)])
+
+# Fire distances for alters
+fire_long_alter <- compute_fire_distance_tables(
+  homes_dt = alter_base[, .(maid, x_f, y_f)],
+  fire_dt = fire,
+  interval_starts = interval_starts
+)
+
+# Cross join alters with time grid
+alter_time <- CJ(maid = unique(alter_base$maid), t_start = interval_starts)
+alter_time <- merge(alter_time, alter_base, by = "maid", all.x = TRUE)
+alter_time <- merge(alter_time, fire_long_alter, by = c("maid", "t_start"), all.x = TRUE)
+
+# Dynamic official info
+alter_time[, neighbor_warning_it := fifelse(!is.na(warning) & warning <= t_start, 1L, 0L)]
+alter_time[, neighbor_order_stage_it := 0L]
+for (cc in c("order_1", "order_2", "order_3", "order_4")) {
+  alter_time[, neighbor_order_stage_it := neighbor_order_stage_it + fifelse(!is.na(get(cc)) & get(cc) <= t_start, 1L, 0L)]
+}
+alter_time[, neighbor_any_order_it := as.integer(neighbor_order_stage_it >= 1)]
+
+# Dynamic peer evacuation (only for alters with known evtime)
+alter_time[, neighbor_has_known_evtime := as.integer(!is.na(evtime))]
+alter_time[, neighbor_evacuated_before_it := fifelse(!is.na(evtime) & evtime < t_start, 1L, 0L)]
+
+# Standardize threat vars if needed later
+alter_time[, active_fire_dist_it_z := zscore(active_fire_dist_it)]
+alter_time[, cumulative_fire_dist_it_z := zscore(cumulative_fire_dist_it)]
+
+head(alter_time)
+```
+
+# Build ego-to-alter directed edges and split peers by within-BG vs outside-BG
+
+This is the key step for reducing reflection / shared-local-exposure concerns.
+
+```{r directed-ego-alter-edges}
+# Directed edges from ego -> alter
+edge_ego <- rbindlist(list(
+  network_dt[, .(source, target, overlap_time, overlap_count)],
+  network_dt[, .(source = target, target = source, overlap_time, overlap_count)]
+))
+edge_ego <- edge_ego[source %in% ego_ids & source != target]
+
+# Attach ego BG and alter BG
+edge_ego <- merge(edge_ego, person_unique[, .(source = maid, ego_bg = GEOID_12)], by = "source", all.x = TRUE)
+edge_ego <- merge(edge_ego, alter_base[, .(target = maid, alter_bg = GEOID_12)], by = "target", all.x = TRUE)
+edge_ego[, peer_scope := fifelse(ego_bg == alter_bg, "within_bg", "outside_bg")]
+
+# Weights
+if (USE_WEIGHTED_PEERS) {
+  edge_ego[, w := get(WEIGHT_COL)]
+  edge_ego[!is.finite(w) | w <= 0, w := 1]
+} else {
+  edge_ego[, w := 1]
+}
+
+head(edge_ego)
+```
+
+# Aggregate dynamic peer variables at each interval
+
+We aggregate alter statuses to the ego-time level, separately for:
+- peers **within the ego’s BG**
+- peers **outside the ego’s BG**
+
+```{r peer-aggregation}
+peer_list <- lapply(interval_starts, function(tt) {
+  alt_t <- alter_time[t_start == tt, .(
+    maid, neighbor_warning_it, neighbor_order_stage_it, neighbor_any_order_it,
+    active_fire_dist_it, cumulative_fire_dist_it,
+    neighbor_evacuated_before_it, neighbor_has_known_evtime
+  )]
+
+  temp <- merge(edge_ego, alt_t, by.x = "target", by.y = "maid", all.x = TRUE)
+
+  # Helper to aggregate by scope
+  agg_one <- function(dt, suffix) {
+    if (nrow(dt) == 0) {
+      return(data.table(
+        maid = character(),
+        peer_n = integer(),
+        peer_warning_share = numeric(),
+        peer_order_stage_mean = numeric(),
+        peer_any_order_share = numeric(),
+        peer_active_fire_dist_mean = numeric(),
+        peer_cumulative_fire_dist_mean = numeric(),
+        peer_evac_share = numeric(),
+        peer_known_evtime_n = integer()
+      ))
+    }
+
+    if (USE_WEIGHTED_PEERS) {
+      out <- dt[, .(
+        peer_n = .N,
+        peer_warning_share = weighted.mean(neighbor_warning_it, w, na.rm = TRUE),
+        peer_order_stage_mean = weighted.mean(neighbor_order_stage_it, w, na.rm = TRUE),
+        peer_any_order_share = weighted.mean(neighbor_any_order_it, w, na.rm = TRUE),
+        peer_active_fire_dist_mean = weighted.mean(active_fire_dist_it, w, na.rm = TRUE),
+        peer_cumulative_fire_dist_mean = weighted.mean(cumulative_fire_dist_it, w, na.rm = TRUE)
+      ), by = source]
+
+      out_ev <- dt[neighbor_has_known_evtime == 1, .(
+        peer_evac_share = weighted.mean(neighbor_evacuated_before_it, w, na.rm = TRUE),
+        peer_known_evtime_n = .N
+      ), by = source]
+    } else {
+      out <- dt[, .(
+        peer_n = .N,
+        peer_warning_share = mean(neighbor_warning_it, na.rm = TRUE),
+        peer_order_stage_mean = mean(neighbor_order_stage_it, na.rm = TRUE),
+        peer_any_order_share = mean(neighbor_any_order_it, na.rm = TRUE),
+        peer_active_fire_dist_mean = mean(active_fire_dist_it, na.rm = TRUE),
+        peer_cumulative_fire_dist_mean = mean(cumulative_fire_dist_it, na.rm = TRUE)
+      ), by = source]
+
+      out_ev <- dt[neighbor_has_known_evtime == 1, .(
+        peer_evac_share = mean(neighbor_evacuated_before_it, na.rm = TRUE),
+        peer_known_evtime_n = .N
+      ), by = source]
+    }
+
+    out <- merge(out, out_ev, by = "source", all.x = TRUE)
+    setnames(out, "source", "maid")
+    setnames(out,
+             old = setdiff(names(out), "maid"),
+             new = paste0(setdiff(names(out), "maid"), suffix))
+    out
+  }
+
+  within_dt <- temp[peer_scope == "within_bg"]
+  outside_dt <- temp[peer_scope == "outside_bg"]
+
+  a <- agg_one(within_dt, "_within_bg")
+  b <- agg_one(outside_dt, "_outside_bg")
+  merged <- merge(a, b, by = "maid", all = TRUE)
+  merged[, t_start := tt]
+  merged
+})
+
+peer_long <- rbindlist(peer_list, fill = TRUE)
+head(peer_long)
+```
+
+# Merge peer features into the long table
+
+```{r merge-peer-features}
+long_dt <- merge(long_dt, peer_long, by = c("maid", "t_start"), all.x = TRUE)
+
+# Standardize peer variables that are shares or means split by within/outside BG
+peer_scale_vars <- names(long_dt)[
+  grepl("^peer_.*(share|mean)_(within_bg|outside_bg)$", names(long_dt))
+]
+
+for (cc in peer_scale_vars) {
+  long_dt[, paste0(cc, "_z") := zscore(get(cc))]
+}
+
+head(long_dt)
+```
+
+# Plot: empirical hazard over time
+
+```{r hazard-plot}
+hazard_dt <- long_dt[, .(
+  n_at_risk = uniqueN(maid),
+  n_events = sum(event)
+), by = t_start][order(t_start)]
+hazard_dt[, empirical_hazard := n_events / n_at_risk]
+
+p_hazard <- ggplot(hazard_dt, aes(x = t_start, y = empirical_hazard)) +
+  geom_line(linewidth = 1.1, color = "#D62828") +
+  geom_point(size = 2, color = "#003049") +
+  scale_x_continuous(breaks = seq(START_HOUR, max(hazard_dt$t_start), by = 0.5), labels = label_number(accuracy = 0.25)) +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Empirical interval-specific evacuation hazard",
+    x = "Interval start hour (decimal)",
+    y = "Hazard"
+  )
+
+p_hazard
+```
+
+# Candidate variable bank and theory-driven screening
+
+We first build the **full candidate bank**, then use theory, interpretability, and redundancy checks to decide what enters the main model.
+
+```{r candidate-bank}
+blocks <- list(
+  time = c("time_since_start_hr", "time_since_start_hr_sq"),
+  own_threat = c("active_fire_dist_it_z", "cumulative_fire_dist_it_z", "warning_received_it", "order_stage_it", "any_order_it"),
+  bg = paste0(intersect(BG_CANDIDATES, names(long_dt)), "_z"),
+  ego = paste0(intersect(c(
+    "ego_degree", "ego_strength_time", "ego_strength_count", "ego_avg_tie_time",
+    "ego_strong_tie_share", "ego_density", "ego_clustering", "ego_closeness",
+    "ego_betweenness", "ego_night_share", "ego_day_share"
+  ), names(long_dt)), "_z"),
+  peer_within = paste0(intersect(c(
+    "peer_warning_share_within_bg", "peer_order_stage_mean_within_bg",
+    "peer_any_order_share_within_bg", "peer_active_fire_dist_mean_within_bg",
+    "peer_cumulative_fire_dist_mean_within_bg", "peer_evac_share_within_bg"
+  ), names(long_dt)), "_z"),
+  peer_outside = paste0(intersect(c(
+    "peer_warning_share_outside_bg", "peer_order_stage_mean_outside_bg",
+    "peer_any_order_share_outside_bg", "peer_active_fire_dist_mean_outside_bg",
+    "peer_cumulative_fire_dist_mean_outside_bg", "peer_evac_share_outside_bg"
+  ), names(long_dt)), "_z")
+)
+
+blocks
+```
+
+## Simple redundancy screen
+
+This is not the final selection rule. It is just an initial diagnostic to identify highly redundant candidates.
+
+```{r redundancy-screen}
+all_candidates <- unlist(blocks, use.names = FALSE)
+all_candidates <- unique(all_candidates[all_candidates %in% names(long_dt)])
+
+# Correlation requires numeric variables and at least two columns
+num_candidates <- all_candidates[sapply(long_dt[, ..all_candidates], is.numeric)]
+if (length(num_candidates) < 2) {
+  stop("Need at least 2 numeric candidate variables to compute correlations.")
+}
+
+cor_dt  <- long_dt[, ..num_candidates]
+cor_mat <- suppressWarnings(cor(cor_dt, use = "pairwise.complete.obs"))
+
+# Show only the strongest correlations for inspection
+cor_long <- as.data.table(as.table(cor_mat))
+setnames(cor_long, names(cor_long), c("var1", "var2", "corr"))
+
+cor_long <- cor_long[
+  var1 != var2
+][
+  , abs_corr := abs(corr)
+][
+  abs_corr >= 0.70
+][
+  order(-abs_corr)
+]
+
+head(cor_long, 30)
+```
+
+# Recommended main model specification
+
+My recommendation is to keep the main model focused on the most defensible and policy-relevant blocks:
+
+- time baseline
+- active own threat
+- warning / order stage
+- selected BG context
+- selected interpretable ego-network measures
+- peer warning/order/active-fire split into within-BG and outside-BG
+
+Peer evacuation share should be used as a **secondary robustness variable**, not the main evidence of social influence.
+
+```{r choose-main-model-vars}
+peer_candidates <- c(
+  "peer_warning_share_within_bg_z", "peer_warning_share_outside_bg_z",
+  "peer_order_stage_mean_within_bg_z", "peer_order_stage_mean_outside_bg_z",
+  "peer_active_fire_dist_mean_within_bg_z", "peer_active_fire_dist_mean_outside_bg_z"
+)
+
+# Keep only peer variables that both exist and have at least some non-missing values
+peer_existing <- intersect(peer_candidates, names(long_dt))
+peer_keep <- peer_existing[
+  sapply(peer_existing, function(v) sum(!is.na(long_dt[[v]])) > 0)
+]
+
+main_vars <- unique(c(
+  # time baseline
+  "time_since_start_hr", "time_since_start_hr_sq",
+
+  # own dynamic context
+  "active_fire_dist_it_z", "warning_received_it", "order_stage_it",
+
+  # BG context (adjust later after reviewing collinearity and policy meaning)
+  intersect(c(
+    "Median_Household_Income_z", "Perc_Under5_z",
+    "Perc_FemaleHeaded_HH_z", "Perc_Unemployed_z",
+    "Perc_MobileHomes_z", "Perc_Renter_CostBurden_30plus_z", "Perc_HH_SocialSecurity_z", "home_work_dist_km_z"
+  ), names(long_dt)),
+
+  # interpretable ego-network measures
+  intersect(c(
+    "ego_degree_z", 
+    "ego_density_z", 
+  ), names(long_dt)),
+
+  # peer context split by geography
+  peer_keep
+))
+
+main_vars
+```
+
+# Final model table
+
+```{r model-table}
+# Keep only needed columns + IDs
+model_dt <- unique(long_dt[, c("maid", "GEOID_12", "event", main_vars), with = FALSE])
+model_dt <- model_dt[complete.cases(model_dt)]
+
+cat("Final model rows:", nrow(model_dt), "\n")
+cat("Unique egos in final model:", uniqueN(model_dt$maid), "\n")
+cat("Events in final model:", sum(model_dt$event), "\n")
+
+# Optional quick VIF screen for a simpler pooled model matrix (diagnostic only)
+# The final model is mixed-effects, so treat this as a rough guide.
+```
+
+# Main multilevel discrete-time cloglog model
+
+This is the recommended final model.
+
+## Why this model
+
+- **cloglog link** matches the event-history framing
+- **(1 | GEOID_12)** addresses shared BG dependence
+- **(1 | maid)** addresses repeated interval dependence within person
+
+```{r fit-main-cloglog}
+fixed_terms <- paste(main_vars, collapse = " + ")
+formula_main <- as.formula(paste0(
+  "event ~ ", fixed_terms, " + (1 | GEOID_12) + (1 | maid)"
+))
+
+model_main <- glmmTMB(
+  formula = formula_main,
+  data = model_dt,
+  family = binomial(link = "cloglog")
+)
+
+summary(model_main)
+```
+
+# Robustness models
+
+We fit several robustness models that directly address the main methodological concerns.
+
+## Robustness 1: logit link
+
+```{r fit-robust-logit}
+model_logit <- glmmTMB(
+  formula = formula_main,
+  data = model_dt,
+  family = binomial(link = "logit")
+)
+summary(model_logit)
+```
+
+## Robustness 2: cumulative fire instead of active fire
+
+```{r fit-robust-cumulative-fire}
+vars_cum <- main_vars
+vars_cum[vars_cum == "active_fire_dist_it_z"] <- "cumulative_fire_dist_it_z"
+vars_cum <- vars_cum[vars_cum %in% names(model_dt)]
+formula_cum <- as.formula(paste0(
+  "event ~ ", paste(vars_cum, collapse = " + "), " + (1 | GEOID_12) + (1 | maid)"
+))
+
+model_cum_fire <- glmmTMB(
+  formula = formula_cum,
+  data = model_dt,
+  family = binomial(link = "cloglog")
+)
+summary(model_cum_fire)
+```
+
+## Robustness 3: add peer evacuation share as secondary evidence
+
+```{r fit-robust-peer-evac}
+robust_peer_vars <- unique(c(
+  main_vars,
+  intersect(c(
+    "peer_evac_share_within_bg_z", "peer_evac_share_outside_bg_z",
+    "peer_known_evtime_n_within_bg", "peer_known_evtime_n_outside_bg"
+  ), names(model_dt))
+))
+
+if (any(grepl("peer_evac_share", robust_peer_vars))) {
+  formula_peer_evac <- as.formula(paste0(
+    "event ~ ", paste(robust_peer_vars, collapse = " + "), " + (1 | GEOID_12) + (1 | maid)"
+  ))
+
+  model_peer_evac <- glmmTMB(
+    formula = formula_peer_evac,
+    data = model_dt,
+    family = binomial(link = "cloglog")
+  )
+
+  summary(model_peer_evac)
+}
+```
+
+# Plot: coefficient forest plot for the main model
+
+```{r coef-plot-main, fig.height=10}
+coef_main <- broom.mixed::tidy(model_main, effects = "fixed", conf.int = TRUE) |>
+  filter(term != "(Intercept)") |>
+  mutate(term = fct_reorder(term, estimate))
+
+p_coef <- ggplot(coef_main, aes(x = estimate, y = term)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.15, color = "#555555") +
+  geom_point(size = 2.5, color = "#1D3557") +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Main multilevel cloglog model: fixed-effect estimates",
+    x = "Coefficient estimate (95% CI)",
+    y = NULL
+  )
+
+p_coef
+```
+
+# Plot: compare active-fire and cumulative-fire model coefficients
+
+```{r compare-models-plot, fig.height=10}
+coef_active <- broom.mixed::tidy(model_main, effects = "fixed", conf.int = TRUE) |>
+  mutate(model = "Active fire")
+coef_cum <- broom.mixed::tidy(model_cum_fire, effects = "fixed", conf.int = TRUE) |>
+  mutate(model = "Cumulative fire")
+
+coef_compare <- bind_rows(coef_active, coef_cum) |>
+  filter(term != "(Intercept)")
+
+p_compare <- ggplot(coef_compare, aes(x = estimate, y = term, color = model)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray60") +
+  geom_point(position = position_dodge(width = 0.5)) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.12,
+                 position = position_dodge(width = 0.5)) +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Coefficient comparison: active-fire vs cumulative-fire specification",
+    x = "Estimate (95% CI)",
+    y = NULL,
+    color = NULL
+  )
+
+p_compare
+```
+
+# Model summary table
+
+```{r model-summary-table}
+model_summary <- tibble(
+  model = c("Main cloglog", "Logit robustness", "Cumulative-fire robustness"),
+  AIC = c(AIC(model_main), AIC(model_logit), AIC(model_cum_fire)),
+  BIC = c(BIC(model_main), BIC(model_logit), BIC(model_cum_fire)),
+  logLik = c(logLik(model_main)[1], logLik(model_logit)[1], logLik(model_cum_fire)[1])
+)
+
+model_summary
+```
+
+# Final methodological notes
+
+## What this notebook explicitly addresses
+
+- active fire windows using `Obs_Window__min_`
+- all-nodes file as alter universe
+- within-BG vs outside-BG peer decomposition
+- interpretable ego-network measures
+- full candidate variable bank before final selection
+- both person-level and BG-level dependence structure via random intercepts
+
+## What it does **not** fully solve
+
+- true causal reflection / social influence identification
+- uncertainty in inferred `evtime`
+- time-varying road congestion or route constraints
+- measurement error in the inferred network ties
+
+## Recommended interpretation
+
+Treat the peer warning/order/fire variables as the main **social-context** evidence. Treat peer evacuation behavior, if used, as **secondary and potentially endogenous**.
+
+# Save outputs
+
+```{r save-outputs}
+out_dir <- "/mnt/data/campfire_r_outputs"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+fwrite(long_dt, file.path(out_dir, "person_period_long_r.csv"))
+fwrite(model_dt, file.path(out_dir, "model_dt_r.csv"))
+fwrite(as.data.table(broom.mixed::tidy(model_main, effects = "fixed", conf.int = TRUE)),
+       file.path(out_dir, "main_model_fixed_effects.csv"))
+fwrite(as.data.table(model_summary), file.path(out_dir, "model_summary.csv"))
+
+cat("Saved outputs to:", out_dir, "\n")
+```

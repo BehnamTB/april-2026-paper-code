@@ -1,0 +1,388 @@
+
+---
+title: "Camp Fire Behavioral Modeling from Prebuilt Long Table"
+output: html_notebook
+---
+
+```{r setup}
+knitr::opts_chunk$set(message = TRUE, warning = TRUE)
+required_pkgs <- c("data.table","glmmTMB","ggplot2","broom.mixed","arrow")
+for (p in required_pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+  library(p, character.only = TRUE)
+}
+```
+
+## Config
+
+```{r config}
+LONG_TABLE_PATH <- "data/Long_Table/long_daydeg20_nightdeg10_dist1p0_mincnt0_n_split.csv"   # or .csv
+PEER_SCOPE_MODE <- "split"   # "all", "split", or "both"
+USE_BG_RANDOM_INTERCEPT <- TRUE
+```
+
+## Read long table only
+
+```{r read-long}
+long_dt <- fread(LONG_TABLE_PATH, na.strings = c("", "NA", "NaN", "NULL"))
+setDT(long_dt)
+setnames(long_dt, trimws(names(long_dt)))
+
+required_cols <- c("maid", "t_start", "event")
+missing_cols <- setdiff(required_cols, names(long_dt))
+if (length(missing_cols) > 0) {
+  stop("Missing required columns: ", paste(missing_cols, collapse = ", "))
+}
+
+long_dt[, maid := trimws(as.character(maid))]
+long_dt[, t_start := as.numeric(t_start)]
+long_dt[, event := as.integer(event)]
+
+if (anyNA(long_dt$maid)) stop("maid contains NA after import")
+if (anyNA(long_dt$t_start)) stop("t_start contains NA after import/coercion")
+if (anyNA(long_dt$event)) stop("event contains NA after import/coercion")
+
+dup_rows <- long_dt[duplicated(long_dt[, .(maid, t_start)])]
+if (nrow(dup_rows) > 0) {
+  print(head(dup_rows))
+  stop("Found duplicated (maid, t_start) rows")
+}
+
+cat("rows:", nrow(long_dt), "\n")
+cat("unique maids:", uniqueN(long_dt$maid), "\n")
+cat("events:", sum(long_dt$event, na.rm = TRUE), "\n")
+```
+
+## Candidate variable blocks
+
+```{r}
+colnames(long_dt)
+```
+
+
+```{r candidate-blocks}
+MODEL_BG_VARS <- c(
+  "Perc_PublicAssist_Among_AllHH",
+  "Perc_Unemployed",
+  "Perc_65plus",
+  "Perc_Under5",
+  "Perc_FemaleHeaded_HH",
+  "Perc_RenterOccupied_Among_Occupied",
+  "Perc_MobileHomes",
+  "home_work_dist_km"
+  
+)
+
+candidate_blocks <- list(
+  time = intersect(c("time_c_z", "time_c_sq_z"), names(long_dt)),
+  own = intersect(c(
+    "active_fire_dist_it_filled_z",
+    "warning_received_it_z",
+    "order_stage_it_z",
+    "any_order_it_z"
+  ), names(long_dt)),
+  bg = sort(unique(intersect(paste0(MODEL_BG_VARS, "_z"), names(long_dt)))),
+  ego = sort(unique(intersect(c(
+    "ego_degree_z",  "ego_density_z",
+    "ego_clustering_z", "ego_closeness_z", "ego_betweenness_z"
+  ), names(long_dt)))),
+  peer = sort(unique(grep("^peer_.*_z$", names(long_dt), value = TRUE)))
+)
+
+candidate_blocks
+```
+
+## Initial main model variables
+
+
+```{r candidates}
+Model_BG_VARS <- c(
+  "Perc_PublicAssist_Among_AllHH",
+  "Perc_Unemployed",
+  "Perc_65plus",
+  "Perc_Under5",
+  "Perc_FemaleHeaded_HH",
+  "Perc_RenterOccupied_Among_Occupied",
+  "Perc_MobileHomes",
+  "home_work_dist_km_z"
+)
+
+candidate_blocks <- list(
+  time = intersect(c("time_c_z", "time_c_sq_z"), names(long_dt)),
+
+  own = intersect(c(
+    "active_fire_dist_it_filled_z",
+    "warning_received_it_z",
+    "order_stage_it_z",
+    "any_order_it_z"
+  ), names(long_dt)),
+
+  bg = sort(unique(intersect(paste0(Model_BG_VARS, "_z"), names(long_dt)))),
+
+  ego = sort(unique(intersect(c(
+    "ego_degree_z",
+    "ego_density_z",
+    "ego_clustering_z",
+    "ego_closeness_z",
+    "ego_betweenness_z",
+    "has_any_tie_z"
+  ), names(long_dt)))),
+
+  # optional_missing = sort(unique(intersect(c(
+  #   "home_work_dist_km_filled_z",
+  #   "home_work_dist_km_missing_z"
+  # ), names(long_dt)))),
+
+  peer = sort(unique(grep("^peer_.*_z$", names(long_dt), value = TRUE)))
+)
+
+MAIN_MODEL_VARS <- unique(c(
+  candidate_blocks$time,
+  intersect(c("active_fire_dist_it_filled_z", "warning_received_it_z", "order_stage_it_z"), names(long_dt)),
+  intersect(c(
+    "Perc_Under5_z",
+    "Perc_Unemployed_z",
+    "Perc_RenterOccupied_Among_Occupied_z",
+    "Perc_MobileHomes_z",
+    "home_work_dist_km_z"
+  ), names(long_dt)),
+  candidate_blocks$optional_missing,
+  intersect(c("ego_degree_z",  "ego_closeness_z"), names(long_dt)),
+  if (PEER_SCOPE_MODE == "all") intersect(c(
+    "peer_fire_dist_mean_all_z", "peer_evac_share_all_z", "peer_order_share_all_z" , "peer_warning_share_all_z" ), names(long_dt)) else NULL,
+  if (PEER_SCOPE_MODE == "split") intersect(c(
+    "peer_evac_share_outside_bg_z", "peer_evac_share_within_bg_z" ,       "peer_fire_dist_mean_outside_bg_z"  ,
+    "peer_fire_dist_mean_within_bg_z"  , "peer_order_share_outside_bg_z",    "peer_order_share_within_bg_z"  ,    "peer_warning_share_outside_bg_z" ,    "peer_warning_share_within_bg_z"
+  ), names(long_dt)) else NULL,
+  if (PEER_SCOPE_MODE == "both") intersect(c(
+    "peer_warning_share_all_z",
+    "peer_fire_dist_mean_all_z",
+  ), names(long_dt)) else NULL
+))
+
+MAIN_MODEL_VARS
+```
+
+## Modeling table
+
+```{r model-data}
+need_cols <- unique(c("maid", "GEOID_12", "event", MAIN_MODEL_VARS))
+model_dt <- unique(long_dt[, ..need_cols])
+
+remaining_na <- names(which(colSums(is.na(model_dt)) > 0))
+remaining_na <- setdiff(remaining_na, c("maid", "GEOID_12"))
+if (length(remaining_na) > 0) {
+  message("Remaining NA columns before fitting: ", paste(remaining_na, collapse = ", "))
+}
+
+model_dt_complete <- model_dt[complete.cases(model_dt)]
+
+cat("rows:", nrow(model_dt_complete), "\n")
+cat("unique maids:", uniqueN(model_dt_complete$maid), "\n")
+cat("unique BGs:", uniqueN(model_dt_complete$GEOID_12), "\n")
+cat("events:", sum(model_dt_complete$event), "\n")
+```
+
+## Fixed-only cloglog
+
+
+```{r fixed-terms}
+fixed_terms <- paste(MAIN_MODEL_VARS, collapse = " + ")
+fixed_only_formula <- as.formula(paste0("event ~ ", fixed_terms))
+formula_bg_only <- as.formula(paste0("event ~ ", fixed_terms, " + (1 | GEOID_12)"))
+formula_maid_only <- as.formula(paste0("event ~ ", fixed_terms, " + (1 | maid)"))
+formula_full <- as.formula(paste0("event ~ ", fixed_terms, " + (1 | GEOID_12) + (1 | maid)"))
+fixed_only_formula
+formula_bg_only
+formula_maid_only
+formula_full
+```
+
+```{r diagnostics}
+sapply(model_dt_complete[, ..MAIN_MODEL_VARS], function(x) length(unique(x)))
+
+num_vars <- model_dt_complete[, ..MAIN_MODEL_VARS]
+num_vars <- num_vars[, which(vapply(num_vars, is.numeric, logical(1))), with = FALSE]
+cor_mat <- cor(num_vars, use = "pairwise.complete.obs")
+round(cor_mat, 2)
+```
+
+## BG-only multilevel cloglog
+
+```{r fit-fixed-only}
+glm_cloglog <- glm(
+  fixed_only_formula,
+  data = model_dt_complete,
+  family = binomial(link = "cloglog")
+)
+summary(glm_cloglog)
+```
+
+## BG-only logit robustness
+
+```{r fit-bg-only}
+cat("Starting BG-only cloglog fit at:", as.character(Sys.time()), "\n")
+bg_time <- system.time({
+  model_bg_only <- glmmTMB(
+    formula_bg_only,
+    data = model_dt_complete,
+    family = binomial(link = "cloglog"),
+    control = glmmTMBControl(optCtrl = list(iter.max = 300, eval.max = 300))
+  )
+})
+cat("Finished BG-only cloglog fit at:", as.character(Sys.time()), "\n")
+print(bg_time)
+summary(model_bg_only)
+```
+
+
+
+```{r fit-maid-only}
+model_maid_only <- NULL
+maid_fit_error <- NULL
+cat("Starting maid-only cloglog fit at:", as.character(Sys.time()), "\n")
+maid_time <- system.time({
+  tryCatch({
+    model_maid_only <- glmmTMB(
+      formula_maid_only,
+      data = model_dt_complete,
+      family = binomial(link = "cloglog"),
+      control = glmmTMBControl(optCtrl = list(iter.max = 300, eval.max = 300))
+    )
+  }, error = function(e) {
+    maid_fit_error <<- conditionMessage(e)
+  })
+})
+cat("Finished maid-only cloglog fit at:", as.character(Sys.time()), "\n")
+print(maid_time)
+if (!is.null(model_maid_only)) {
+  summary(model_maid_only)
+} else {
+  cat("Maid-only model failed:\n", maid_fit_error, "\n")
+}
+```
+
+
+
+```{r fit-full-model}
+model_cloglog <- NULL
+full_fit_error <- NULL
+cat("Starting full cloglog fit at:", as.character(Sys.time()), "\n")
+full_time <- system.time({
+  tryCatch({
+    model_cloglog <- glmmTMB(
+      formula_full,
+      data = model_dt_complete,
+      family = binomial(link = "cloglog"),
+      control = glmmTMBControl(optCtrl = list(iter.max = 300, eval.max = 300))
+    )
+  }, error = function(e) {
+    full_fit_error <<- conditionMessage(e)
+  })
+})
+cat("Finished full cloglog fit at:", as.character(Sys.time()), "\n")
+print(full_time)
+if (!is.null(model_cloglog)) {
+  summary(model_cloglog)
+} else {
+  cat("Full model failed:\n", full_fit_error, "\n")
+}
+```
+
+
+
+```{r fit-bg-logit}
+model_logit_bg <- NULL
+logit_bg_error <- NULL
+cat("Starting BG-only logit fit at:", as.character(Sys.time()), "\n")
+logit_bg_time <- system.time({
+  tryCatch({
+    model_logit_bg <- glmmTMB(
+      update(formula_bg_only, . ~ .),
+      data = model_dt_complete,
+      family = binomial(link = "logit"),
+      control = glmmTMBControl(optCtrl = list(iter.max = 300, eval.max = 300))
+    )
+  }, error = function(e) {
+    logit_bg_error <<- conditionMessage(e)
+  })
+})
+cat("Finished BG-only logit fit at:", as.character(Sys.time()), "\n")
+print(logit_bg_time)
+if (!is.null(model_logit_bg)) {
+  summary(model_logit_bg)
+} else {
+  cat("BG-only logit model failed:\n", logit_bg_error, "\n")
+}
+```
+
+
+
+
+# Results and plots
+
+```{r results-plots, fig.height=10}
+hazard_dt <- long_dt[, .(n_at_risk = uniqueN(maid), n_events = sum(event)), by = t_start][order(t_start)]
+hazard_dt[, empirical_hazard := n_events / n_at_risk]
+
+p1 <- ggplot(hazard_dt, aes(x = t_start, y = empirical_hazard)) +
+  geom_line(linewidth = 1.1, color = "#D62828") +
+  geom_point(size = 2, color = "#003049") +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  theme_minimal(base_size = 12) +
+  labs(title = "Empirical interval-specific hazard", x = "Hour", y = "Hazard")
+
+plot_model <- if (!is.null(model_cloglog)) model_cloglog else model_bg_only
+coef_main <- broom.mixed::tidy(plot_model, effects = "fixed", conf.int = TRUE) |>
+  filter(term != "(Intercept)") |>
+  mutate(term = fct_reorder(term, estimate))
+
+p2 <- ggplot(coef_main, aes(x = estimate, y = term)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.15, color = "#555555") +
+  geom_point(size = 2.5, color = "#1D3557") +
+  theme_minimal(base_size = 12) +
+  labs(title = if (is.null(model_cloglog)) "BG-only cloglog model" else "Full multilevel cloglog model", x = "Estimate (95% CI)", y = NULL)
+
+p1 / p2
+```
+
+## Coefficient plot
+
+```{r coef-plot}
+coef_tbl <- broom.mixed::tidy(model_bg_only, effects = "fixed", conf.int = TRUE)
+coef_tbl <- coef_tbl[term != "(Intercept)"]
+
+ggplot(coef_tbl, aes(x = estimate, y = reorder(term, estimate))) +
+  geom_point() +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.15) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  labs(
+    x = "Coefficient",
+    y = NULL,
+    title = "BG-only discrete-time cloglog model"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## Empirical hazard plot
+
+```{r hazard-plot}
+hazard_dt <- unique(long_dt[, .(maid, t_start, event)])
+hazard_dt <- hazard_dt[, .(
+  n_at_risk = uniqueN(maid),
+  n_events = sum(event)
+), by = t_start][order(t_start)]
+
+hazard_dt[, empirical_hazard := n_events / n_at_risk]
+
+ggplot(hazard_dt, aes(t_start, empirical_hazard)) +
+  geom_line() +
+  geom_point(size = 1) +
+  labs(
+    x = "Interval start (hour of day)",
+    y = "Empirical interval hazard",
+    title = "Observed evacuation hazard over time"
+  ) +
+  theme_minimal(base_size = 12)
+```
